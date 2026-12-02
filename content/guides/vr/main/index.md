@@ -115,6 +115,10 @@ As an alternative choice to the Quest 3, the HP Reverb G2 can be found used for 
 
 Based on our indepdendent purchases and testing, we are no longer recommending Pimax headsets due to the software issues we experienced using them, especially in comparison to the software from Valve and Bigscreen. 
 
+We currently do not recommend the Steam Frame due to encoder/decoder issues in SteamVR which cause fine detail, such as the HUD and essential cockpit instruments, to be too blurry to read. We hope this situation changes when Virtual Desktop adds support for the Steam Frame, but this is not guaranteed.
+
+We do not recommend the Apple Vision Pro due to an issue specific to DCS where the conversion from standard definition range color to high definition range color is poor, resulting in severe image quality issues during dark scenes/night flights, such as severe color banding.
+
 [See all of our reviews here](../../../reviews)!
 
 # Recommended Audio
