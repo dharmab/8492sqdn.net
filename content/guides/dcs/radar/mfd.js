@@ -146,13 +146,15 @@ export class MFD {
         let rx = an.x;
         if (an.align === "center") rx = an.x - tw / 2;
         if (an.align === "right") rx = an.x - tw;
-        rect = { x: rx - 4, y: an.y - 11, w: tw + 8, h: 22, action: o.action, disabled: o.disabled };
+        rect = { x: rx - 4, y: an.y - 11, w: tw + 8, h: 22, boxInset: 3, action: o.action, disabled: o.disabled };
       }
       this.osbRects.push(rect);
       if (o.active) {
         ctx.strokeStyle = GREEN;
         ctx.lineWidth = 1.5;
-        ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+        // Keep the box clear of the heading below the top row.
+        const inset = rect.boxInset ?? 0;
+        ctx.strokeRect(rect.x, rect.y + inset, rect.w, rect.h - 2 * inset);
       }
     }
 
@@ -576,6 +578,12 @@ function drawAtkContacts(ctx, a, state) {
     const y = a.y + a.h - Math.min(1, c.rangeNmi / range) * a.h;
     const selected = mark !== null || (tuc && c.id === tuc.id);
 
+    // HITS shows a brick for every contact in TWS, under the symbol if it is a track.
+    if (mode === 'TWS' && hits && c.rangeNmi <= range) {
+      ctx.globalAlpha = 0.5;
+      brick(ctx, x, y, null);
+      ctx.globalAlpha = 1;
+    }
     if (isTrack || (state.assists.ltws && mode === 'RWS' && selected)) {
       hafu(ctx, x, y, 'square', null, mark, YELLOW);
       if (isTrack) aspectStem(ctx, x, y, aspectDeg(state, c), YELLOW);
@@ -587,12 +595,7 @@ function drawAtkContacts(ctx, a, state) {
       ctx.fillText(fmtMach(mach(c.speedKt, c.altFt)), x - HAFU_S - 4, y);
       ctx.textAlign = 'left';
       ctx.fillText(String(Math.round(c.altFt / 1000)).padStart(2, '0'), x + HAFU_S + 4, y);
-    } else if (mode === 'TWS') {
-      if (!hits) continue;
-      ctx.globalAlpha = 0.5;
-      brick(ctx, x, y, null);
-      ctx.globalAlpha = 1;
-    } else {
+    } else if (mode !== 'TWS') {
       brick(ctx, x, y, null, sweepGlow(state, c.id));
     }
   }

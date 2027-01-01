@@ -81,7 +81,7 @@ export function createState() {
       autoAcquire: null, // AACQ: { previousId, frameSearched } for the lock that was dropped, or null
       twsCentering: 'MAN', // 'MAN' | 'AUTO' | 'BIAS'
       autoDT2: true, // TWS fills an empty DT2; RSET turns this off until TWS is selected again
-      hits: false, // TWS HITS option
+      hits: true, // TWS HITS option
     },
     saRangeIndex: saIdx,
     saRangeIndexDcntr: SA_RANGE_OPTIONS_DCNTR.indexOf(60),
