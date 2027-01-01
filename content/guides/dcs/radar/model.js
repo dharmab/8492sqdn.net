@@ -78,7 +78,7 @@ export function createState() {
       agingIndex: AGING_OPTIONS.indexOf(16),
       silent: false, // SIL
       activeScan: false, // one ACTIVE frame is running while silent
-      autoAcquire: null, // AACQ: { previousId } of the lock that was dropped, or null
+      autoAcquire: null, // AACQ: { previousId, frameSearched } for the lock that was dropped, or null
       twsCentering: 'MAN', // 'MAN' | 'AUTO' | 'BIAS'
       hits: false, // TWS HITS option
     },
@@ -483,7 +483,7 @@ export function undesignate(state) {
 // automatically acquire the next contact the sweep hits.
 export function acquire(state) {
   if (state.radar.mode === 'STT') {
-    state.radar.autoAcquire = { previousId: state.lsId };
+    state.radar.autoAcquire = { previousId: state.lsId, frameSearched: false };
     exitSTT(state);
     state.lsId = null;
     state.dt2Id = null;
@@ -672,13 +672,14 @@ function ageContacts(state) {
 }
 
 // AACQ: lock the nearest of the contacts the beam just hit. The contact whose lock
-// was dropped is skipped unless it is the only one in the scan volume.
+// was dropped is skipped, unless it is the only one in the scan volume after the
+// radar has finished a frame.
 function autoAcquire(state, hitContacts) {
-  const { previousId } = state.radar.autoAcquire;
+  const { previousId, frameSearched } = state.radar.autoAcquire;
   const inRange = (c) => c.rangeNmi <= displayRange(state);
   const hasOther = state.contacts.some((c) => c.id !== previousId && inRange(c) && inScanVolume(state, c));
   const target = hitContacts
-    .filter((c) => inRange(c) && (c.id !== previousId || !hasOther))
+    .filter((c) => inRange(c) && (c.id !== previousId || (frameSearched && !hasOther)))
     .sort((a, b) => a.rangeNmi - b.rangeNmi)[0];
   if (target) lockContact(state, target);
 }
@@ -742,6 +743,7 @@ function advanceSweep(state, dtSec) {
   }
 
   if (state.radar.autoAcquire) {
+    if (frameDone) state.radar.autoAcquire.frameSearched = true;
     autoAcquire(state, hitContacts);
     return;
   }
