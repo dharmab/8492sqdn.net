@@ -80,6 +80,7 @@ export function createState() {
       activeScan: false, // one ACTIVE frame is running while silent
       autoAcquire: null, // AACQ: { previousId, frameSearched } for the lock that was dropped, or null
       twsCentering: 'MAN', // 'MAN' | 'AUTO' | 'BIAS'
+      autoDT2: true, // TWS fills an empty DT2; RSET turns this off until TWS is selected again
       hits: false, // TWS HITS option
     },
     saRangeIndex: saIdx,
@@ -537,15 +538,17 @@ export function toggleTws(state) {
     return;
   }
   state.radar.mode = 'TWS';
+  state.radar.autoDT2 = true;
   if (barCount(state) === 1) state.radar.barsIndex = BARS_OPTIONS.indexOf(2);
   limitAz(state);
   autoDesignate(state);
 }
 
-// Fill an empty L&S, then an empty DT2, with the nearest undesignated TWS track.
+// Fill an empty L&S, then an empty DT2 unless RSET cleared it, with the nearest
+// undesignated TWS track.
 function autoDesignate(state) {
   if (state.radar.mode !== 'TWS') return;
-  for (const slot of ['lsId', 'dt2Id']) {
+  for (const slot of state.radar.autoDT2 ? ['lsId', 'dt2Id'] : ['lsId']) {
     if (state[slot] !== null) continue;
     const track = twsTracks(state).find((c) => c.id !== state.lsId && c.id !== state.dt2Id);
     if (track) state[slot] = track.id;
@@ -556,10 +559,12 @@ export function toggleTwsCentering(state) {
   state.radar.twsCentering = state.radar.twsCentering === 'MAN' ? 'AUTO' : 'MAN';
 }
 
-// RSET: drop manual designations and BIAS, and return to normal ranking.
+// RSET: drop the L&S, DT2, and BIAS, and designate the highest-priority track as the L&S.
+// The DT2 stays empty until one is designated.
 export function resetTws(state) {
   state.lsId = null;
   state.dt2Id = null;
+  state.radar.autoDT2 = false;
   if (state.radar.twsCentering === 'BIAS') state.radar.twsCentering = 'AUTO';
   autoDesignate(state);
 }
