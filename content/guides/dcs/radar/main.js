@@ -124,14 +124,12 @@ const atk = new MFD(document.getElementById("mfd-atk"), {
 });
 
 const scene = new Scene3D(document.getElementById("scene3d"));
-const ltwsBox = document.getElementById("assist-ltws");
 
 function render() {
   azel.draw(state);
   sa.draw(state);
   atk.draw(state);
   scene.update(state);
-  ltwsBox.checked = state.assists.ltws;
 }
 
 function change(mutate) {
@@ -143,11 +141,9 @@ document.getElementById("assist-3d").addEventListener("change", (e) => {
   state.assists.show3dVolume = e.target.checked;
   render();
 });
-ltwsBox.addEventListener("change", () => change(() => setLtws(state, ltwsBox.checked)));
 
 // Sync model with browser-restored checkbox state before first render.
 state.assists.show3dVolume = document.getElementById("assist-3d").checked;
-state.assists.ltws         = ltwsBox.checked;
 
 setupHotas(state, render);
 setupScs(state, render);
