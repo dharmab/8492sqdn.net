@@ -2,23 +2,24 @@
 
 import {
   SCOPE_AZ_DEG,
-  ELEV_LIMIT_DEG,
-  BAR_DEG,
-  BARS_OPTIONS,
+  ELEV_SCALE_DEG,
+  AZEL_VIEW_EL_DEG,
   azBounds,
   elBounds,
-  scanCenter,
-  azWidth,
   displayRange,
   saRange,
   contactElevation,
-  isDetected,
+  isVisible,
+  isRadiating,
   coneAltitudesAt,
   cursorRange,
   lsContact,
   contactUnderCursor,
+  sweepBarCenterEl,
   sweepGlow,
-  hasBeenSwept,
+  twsTracks,
+  closureKt,
+  aspectDeg,
 } from "./model.js";
 
 export const GREEN = "#33ff66";
@@ -50,7 +51,7 @@ function osbAnchor(osb) {
 export class MFD {
   constructor(canvas, config) {
     this.canvas = canvas;
-    this.config = config; // { title, priorityKey, osbs(state)->[], drawDisplay(ctx, area, state) }
+    this.config = config; // { title, priorityKey, osbs(state)->[], drawDisplay(ctx, area, state), drawMargin(ctx, area, state) }
     this.osbRects = [];
     canvas.addEventListener("click", (e) => this.onClick(e));
   }
@@ -133,6 +134,11 @@ export class MFD {
         if (an.align === "center") rx = an.x - maxW / 2;
         if (an.align === "right") rx = an.x - maxW;
         rect = { x: rx - 4, y: an.y - totalH / 2, w: maxW + 8, h: totalH, action: o.action, disabled: o.disabled };
+        if (o.activeLine != null) {
+          ctx.strokeStyle = GREEN;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(rect.x, rect.y + o.activeLine * lineH, rect.w, lineH);
+        }
       } else {
         ctx.textAlign = an.align;
         ctx.fillText(o.label, an.x, an.y);
@@ -179,6 +185,8 @@ export class MFD {
       ctx.fill();
     }
 
+    if (this.config.drawMargin) this.config.drawMargin(ctx, a, state);
+
     // Page content, clipped to display area.
     ctx.save();
     ctx.beginPath();
@@ -206,7 +214,19 @@ function drawStar(ctx, x, y, r, color) {
   ctx.fill();
 }
 
-function brick(ctx, x, y, isLS, glow = 0) {
+// Diamond marking the DT2.
+function drawDiamond(ctx, x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x, y - r);
+  ctx.lineTo(x + r, y);
+  ctx.lineTo(x, y + r);
+  ctx.lineTo(x - r, y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function brick(ctx, x, y, mark, glow = 0) {
   ctx.shadowColor = '#33ff66';
   ctx.shadowBlur = 22 * glow;
   // Brighten the brick toward white-green at peak, and draw twice to
@@ -217,7 +237,19 @@ function brick(ctx, x, y, isLS, glow = 0) {
   ctx.fillRect(x - 5, y - 3, 10, 6);
   if (glow > 0) ctx.fillRect(x - 5, y - 3, 10, 6); // second pass doubles glow spread
   ctx.shadowBlur = 0;
-  if (isLS) drawStar(ctx, x, y - 11, 5, GREEN);
+  drawMark(ctx, x, y - 11, 5, mark, GREEN);
+}
+
+// mark is 'ls' (star), 'dt2' (diamond), or null.
+function drawMark(ctx, x, y, r, mark, color) {
+  if (mark === 'ls') drawStar(ctx, x, y, r, color);
+  if (mark === 'dt2') drawDiamond(ctx, x, y, r, color);
+}
+
+function designationMark(state, contact) {
+  if (contact.id === state.lsId) return 'ls';
+  if (contact.id === state.dt2Id) return 'dt2';
+  return null;
 }
 
 // HAFU half-shape path builders. Each adds its half to the current path.
@@ -261,14 +293,25 @@ const RED    = "#ff4444";
 
 // Draw a HAFU symbol at (x, y). top/bottom are 'square'|'diamond'|'circle'|null.
 // color is GREEN, YELLOW, or RED.
-function hafu(ctx, x, y, top, bottom, isLS, color = GREEN) {
+function hafu(ctx, x, y, top, bottom, mark, color = GREEN) {
   ctx.strokeStyle = color;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   if (top    && HAFU_TOP[top])       HAFU_TOP[top](ctx, x, y);
   if (bottom && HAFU_BOTTOM[bottom]) HAFU_BOTTOM[bottom](ctx, x, y);
   ctx.stroke();
-  if (isLS) drawStar(ctx, x, y, 4, color);
+  drawMark(ctx, x, y, 4, mark, color);
+}
+
+// Aspect stem: points up when the contact flies away from ownship, down when it flies at ownship.
+function aspectStem(ctx, x, y, aspect, color) {
+  const ang = ((aspect - 90) * Math.PI) / 180;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(x + Math.cos(ang) * HAFU_S, y + Math.sin(ang) * HAFU_S);
+  ctx.lineTo(x + Math.cos(ang) * (HAFU_S + 10), y + Math.sin(ang) * (HAFU_S + 10));
+  ctx.stroke();
 }
 
 // Map azimuth (deg) to display X across the fixed +/- scope.
@@ -286,28 +329,132 @@ function speedOfSound(altFt) {
   return 661.5 * Math.sqrt(T / 288.15);
 }
 
+function mach(speedKt, altFt) {
+  return speedKt / speedOfSound(altFt);
+}
+
+// Calibrated airspeed (kt) from true airspeed and altitude, standard atmosphere.
+function calibratedKt(speedKt, altFt) {
+  const qc = Math.pow(1 + 0.2 * mach(speedKt, altFt) ** 2, 3.5) - 1;
+  const pressureRatio = Math.pow(1 - 6.8756e-6 * altFt, 5.2559);
+  return 661.5 * Math.sqrt(5 * (Math.pow(qc * pressureRatio + 1, 2 / 7) - 1));
+}
+
+const fmtMach = (m) => m.toFixed(2).replace(/^0/, '');
+const fmtHeading = (deg) => String(Math.round(deg) % 360).padStart(3, '0') + '°';
+
 // --- ATK RDR (B-scope: azimuth x range) ---
+
+// Ownship data and elevation scale, drawn around the tactical area.
+export function drawAtkMargin(ctx, a, state) {
+  const { headingDeg, speedKt, altFt } = state.ownship;
+  ctx.fillStyle = GREEN;
+  ctx.font = '11px monospace';
+  ctx.textBaseline = 'bottom';
+  ctx.textAlign = 'center';
+  ctx.fillText(fmtHeading(headingDeg), a.x + a.w / 2, a.y - 1);
+  if (state.radar.autoAcquire) {
+    ctx.textAlign = 'left';
+    ctx.fillText('AACQ', a.x + 9, a.y - 1);
+  }
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left';
+  ctx.fillText(String(Math.round(calibratedKt(speedKt, altFt))), a.x, a.y + a.h + 2);
+  ctx.fillText(`M ${mach(speedKt, altFt).toFixed(2)}`, a.x + 34, a.y + a.h + 2);
+  ctx.textAlign = 'right';
+  ctx.fillText(String(altFt), a.x + a.w, a.y + a.h + 2);
+
+  // Long marks at 0° and ±30°, short marks every 10° between them.
+  ctx.strokeStyle = GREEN;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let el = -30; el <= 30; el += 10) {
+    const y = elToAtkY(a, el);
+    ctx.moveTo(a.x - 1, y);
+    ctx.lineTo(a.x - (el % 30 === 0 ? 8 : 4), y);
+  }
+  ctx.stroke();
+}
+
+// Elevation angle to display Y on the ATK RDR elevation scale.
+function elToAtkY(a, elDeg) {
+  const el = Math.max(-ELEV_SCALE_DEG, Math.min(ELEV_SCALE_DEG, elDeg));
+  return a.y + a.h / 2 - (el / ELEV_SCALE_DEG) * (a.h / 2);
+}
+
+// Iron cross: four outlined wedges pointing at a center dot, shown while the radar is silent.
+function drawIronCross(ctx, a) {
+  const inset = a.w * 0.097; // center, from the left and bottom edges
+  const outer = a.w * 0.0916; // center to the base of each wedge
+  const inner = a.w * 0.0098; // center to the tip of each wedge
+  const half = a.w * 0.0085; // half the base width
+  ctx.save();
+  ctx.translate(a.x + inset, a.y + a.h - inset);
+  ctx.strokeStyle = GREEN;
+  ctx.fillStyle = GREEN;
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo(-half, -outer);
+    ctx.lineTo(half, -outer);
+    ctx.lineTo(0, -inner);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.rotate(Math.PI / 2);
+  }
+  ctx.fillRect(-0.75, -0.75, 1.5, 1.5);
+  ctx.restore();
+}
+
+// Velocity vector and horizon line. Ownship is always in level flight.
+function drawHorizon(ctx, a) {
+  const x = a.x + a.w / 2;
+  const y = a.y + a.h / 3;
+  ctx.strokeStyle = GREEN;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(x, y, 4, 0, Math.PI * 2);
+  ctx.moveTo(x - 4, y);
+  ctx.lineTo(x - 11, y);
+  ctx.moveTo(x + 4, y);
+  ctx.lineTo(x + 11, y);
+  ctx.moveTo(x, y - 4);
+  ctx.lineTo(x, y - 9);
+  for (const side of [-1, 1]) {
+    ctx.moveTo(x + side * 20, y);
+    ctx.lineTo(x + side * 65, y);
+    ctx.lineTo(x + side * 65, y + 5);
+  }
+  ctx.stroke();
+}
 
 export function drawAtkRdr(ctx, a, state) {
   const range = displayRange(state);
   const { lo, hi } = azBounds(state);
 
+  const stt = state.radar.mode === 'STT';
+  const { declutterLevel } = state.radar;
+
   // Scanned azimuth sector band.
-  const xl = azToX(a, lo);
-  const xr = azToX(a, hi);
-  ctx.fillStyle = FAINT;
-  ctx.fillRect(xl, a.y, xr - xl, a.h);
-  ctx.strokeStyle = DIM;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(xl, a.y);
-  ctx.lineTo(xl, a.y + a.h);
-  ctx.moveTo(xr, a.y);
-  ctx.lineTo(xr, a.y + a.h);
-  ctx.stroke();
+  if (!stt) {
+    const xl = azToX(a, lo);
+    const xr = azToX(a, hi);
+    ctx.fillStyle = FAINT;
+    ctx.fillRect(xl, a.y, xr - xl, a.h);
+    ctx.strokeStyle = DIM;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(xl, a.y);
+    ctx.lineTo(xl, a.y + a.h);
+    ctx.moveTo(xr, a.y);
+    ctx.lineTo(xr, a.y + a.h);
+    ctx.stroke();
+  }
 
   // Boresight (nose) reference line.
   const xc = azToX(a, 0);
+  ctx.strokeStyle = DIM;
+  ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
   ctx.beginPath();
   ctx.moveTo(xc, a.y);
@@ -315,16 +462,10 @@ export function drawAtkRdr(ctx, a, state) {
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Sweep azimuth line — solid vertical line tracking the current beam position.
-  const sweepX = azToX(a, state.sweep.azDeg);
-  ctx.strokeStyle = GREEN;
-  ctx.lineWidth = 1;
-  ctx.globalAlpha = 0.6;
-  ctx.beginPath();
-  ctx.moveTo(sweepX, a.y);
-  ctx.lineTo(sweepX, a.y + a.h);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
+  // The sweep line stays where it stopped while the radar is silent.
+  drawSweep(ctx, a, state);
+  if (state.radar.silent) drawIronCross(ctx, a);
+  if (declutterLevel === 0) drawHorizon(ctx, a);
 
   // Azimuth tick marks at 0°, ±30°, ±60° along top and bottom inner edges.
   ctx.strokeStyle = DIM;
@@ -338,8 +479,10 @@ export function drawAtkRdr(ctx, a, state) {
     ctx.moveTo(xt, a.y + a.h);
     ctx.lineTo(xt, a.y + a.h - tickLen);
   }
-  // Range tick marks at 1/4, 1/2, 3/4 along left and right inner edges.
-  for (const frac of [0.25, 0.5, 0.75]) {
+  // Range tick marks along left and right inner edges: fifths at 5 and 10 nm, quarters otherwise.
+  const rangeGaps = range <= 10 ? 5 : 4;
+  for (let i = 1; i < rangeGaps; i++) {
+    const frac = i / rangeGaps;
     const yt = a.y + frac * a.h;
     ctx.moveTo(a.x, yt);
     ctx.lineTo(a.x + tickLen, yt);
@@ -348,61 +491,38 @@ export function drawAtkRdr(ctx, a, state) {
   }
   ctx.stroke();
 
-  // Elevation caret (<): starts at antenna tilt, steps down one BAR_DEG per bar scanned.
-  const nBars = BARS_OPTIONS[state.radar.barsIndex];
-  const barsScanned = (nBars - 1) - state.sweep.barIdx;
-  const pipperElev = state.radar.elevDeg - barsScanned * BAR_DEG;
-  const elevFrac = 0.5 - 0.5 * (pipperElev / ELEV_LIMIT_DEG);
-  const caretY = a.y + elevFrac * a.h;
-  const cs = 7; // caret arm half-size
-  ctx.strokeStyle = GREEN;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(a.x + cs, caretY - cs);
-  ctx.lineTo(a.x, caretY);
-  ctx.lineTo(a.x + cs, caretY + cs);
-  ctx.stroke();
+  // Elevation caret (<): the bar being scanned, or the target in STT.
+  const ls = lsContact(state);
+  const caretEl = stt ? contactElevation(state, ls) : sweepBarCenterEl(state, state.sweep.barIdx);
+  const caretY = elToAtkY(a, caretEl);
+  drawCaret(ctx, a.x, caretY, 1);
 
-  if (!state.radar.declutter) {
-    // Range scale label (top-right).
-    ctx.fillStyle = GREEN;
-    ctx.font = "12px monospace";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "top";
-    ctx.fillText(range + "", a.x + a.w - 4, a.y + 18);
+  ctx.fillStyle = GREEN;
+  ctx.font = "12px monospace";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "top";
+  ctx.fillText(range + "", a.x + a.w - 4, a.y + 18);
 
+  ctx.textAlign = "left";
+  if (stt) {
+    ctx.fillText(fmtHeading(ls.headingDeg), a.x + 4, a.y + 20);
+    const rangeY = a.y + a.h - (ls.rangeNmi / range) * a.h;
+    drawCaret(ctx, a.x + a.w, rangeY, -1);
+    if (declutterLevel < 2) {
+      ctx.textBaseline = "middle";
+      ctx.fillText(((ls.altFt - state.ownship.altFt) / 1000).toFixed(1), a.x + 12, caretY);
+      ctx.textAlign = "right";
+      ctx.fillText(String(Math.round(closureKt(state, ls))), a.x + a.w - 12, rangeY);
+    }
+  } else {
     // Elevation readout: cone top/bottom altitude at cursor range.
     const { topFt, bottomFt } = coneAltitudesAt(state, cursorRange(state));
-    ctx.textAlign = "left";
     ctx.fillText(k(topFt) + "↑", a.x + 4, a.y + 20);
     ctx.textBaseline = "bottom";
     ctx.fillText(k(bottomFt) + "↓", a.x + 4, a.y + a.h - 4);
   }
 
-  // Contacts within the scan volume and display range.
-  const ls = lsContact(state);
-  const tuc = contactUnderCursor(state);
-  for (const c of state.contacts) {
-    if (!isDetected(state, c) || c.rangeNmi > range || !hasBeenSwept(state, c)) continue;
-    const x = azToX(a, c.azDeg);
-    const y = a.y + a.h - (c.rangeNmi / range) * a.h;
-    const isLs = ls && c.id === ls.id;
-    const isTuc = tuc && c.id === tuc.id;
-    if (state.assists.ltws && (isLs || isTuc)) {
-      hafu(ctx, x, y, 'square', 'diamond', isLs, YELLOW);
-      const machStr = (c.speedKt / speedOfSound(c.altFt)).toFixed(2).replace(/^0/, '');
-      const angelsStr = String(Math.round(c.altFt / 1000)).padStart(2, '0');
-      ctx.fillStyle = YELLOW;
-      ctx.font = '10px monospace';
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'right';
-      ctx.fillText(machStr, x - HAFU_S - 4, y);
-      ctx.textAlign = 'left';
-      ctx.fillText(angelsStr, x + HAFU_S + 4, y);
-    } else {
-      brick(ctx, x, y, isLs, sweepGlow(state, c.id));
-    }
-  }
+  drawAtkContacts(ctx, a, state);
 
   // Radar cursor — only visible when ATK has TDC priority.
   if (state.tdcPriority === 'atk') {
@@ -410,6 +530,70 @@ export function drawAtkRdr(ctx, a, state) {
     const cy = a.y + a.h - state.cursorAtk.y * a.h;
     const { topFt, bottomFt } = coneAltitudesAt(state, cursorRange(state));
     drawCursor(ctx, cx, cy, topFt, bottomFt);
+  }
+}
+
+// Sweep azimuth line: solid vertical line at the current beam position.
+function drawSweep(ctx, a, state) {
+  const x = azToX(a, state.sweep.azDeg);
+  ctx.strokeStyle = GREEN;
+  ctx.lineWidth = 1;
+  ctx.globalAlpha = 0.6;
+  ctx.beginPath();
+  ctx.moveTo(x, a.y);
+  ctx.lineTo(x, a.y + a.h);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+// Caret with its point at (x, y). side is 1 on the left edge, -1 on the right edge.
+function drawCaret(ctx, x, y, side) {
+  const s = 7;
+  ctx.strokeStyle = GREEN;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(x + side * s, y - s);
+  ctx.lineTo(x, y);
+  ctx.lineTo(x + side * s, y + s);
+  ctx.stroke();
+}
+
+// Displayed contacts. TWS and STT show tracks as HAFUs with an aspect stem. LTWS
+// shows HAFUs for the L&S, DT2, and contact under the cursor. Others are bricks.
+function drawAtkContacts(ctx, a, state) {
+  const range = displayRange(state);
+  const { mode, hits } = state.radar;
+  const tuc = contactUnderCursor(state);
+  const tracks = mode === 'TWS' ? twsTracks(state) : null;
+  for (const c of state.contacts) {
+    if (!isVisible(state, c)) continue;
+    const mark = designationMark(state, c);
+    const isTrack = mode === 'STT' || (tracks !== null && tracks.includes(c));
+    // TWS keeps designated tracks beyond the display range at the top edge.
+    if (c.rangeNmi > range && !(isTrack && mark)) continue;
+    const x = azToX(a, c.azDeg);
+    const y = a.y + a.h - Math.min(1, c.rangeNmi / range) * a.h;
+    const selected = mark !== null || (tuc && c.id === tuc.id);
+
+    if (isTrack || (state.assists.ltws && mode === 'RWS' && selected)) {
+      hafu(ctx, x, y, 'square', null, mark, YELLOW);
+      if (isTrack) aspectStem(ctx, x, y, aspectDeg(state, c), YELLOW);
+      if (!selected) continue;
+      ctx.fillStyle = YELLOW;
+      ctx.font = '10px monospace';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'right';
+      ctx.fillText(fmtMach(mach(c.speedKt, c.altFt)), x - HAFU_S - 4, y);
+      ctx.textAlign = 'left';
+      ctx.fillText(String(Math.round(c.altFt / 1000)).padStart(2, '0'), x + HAFU_S + 4, y);
+    } else if (mode === 'TWS') {
+      if (!hits) continue;
+      ctx.globalAlpha = 0.5;
+      brick(ctx, x, y, null);
+      ctx.globalAlpha = 1;
+    } else {
+      brick(ctx, x, y, null, sweepGlow(state, c.id));
+    }
   }
 }
 
@@ -443,14 +627,10 @@ function drawCursor(ctx, cx, cy, topFt, bottomFt) {
 
 // --- AZ/EL (front view: azimuth x elevation) ---
 
-// Fixed vertical scale for the AZ/EL view: display spans +/- this elevation, so
-// the scanned band visibly grows/shrinks with bars and slides with antenna tilt.
-const VIEW_EL_DEG = 80;
-
 export function drawAzEl(ctx, a, state) {
   const { lo: azLo, hi: azHi } = azBounds(state);
   const { lo: elLo, hi: elHi } = elBounds(state);
-  const elToY = (el) => a.y + a.h - ((el + VIEW_EL_DEG) / (2 * VIEW_EL_DEG)) * a.h;
+  const elToY = (el) => a.y + a.h - ((el + AZEL_VIEW_EL_DEG) / (2 * AZEL_VIEW_EL_DEG)) * a.h;
 
   // Scanned volume: azimuth width x elevation band, on a fixed elevation scale.
   const xl = azToX(a, azLo);
@@ -484,24 +664,13 @@ export function drawAzEl(ctx, a, state) {
   ctx.lineTo(xc, a.y + a.h);
   ctx.stroke();
 
-  // Sweep azimuth line.
-  const sweepX = azToX(a, state.sweep.azDeg);
-  ctx.strokeStyle = GREEN;
-  ctx.lineWidth = 1;
-  ctx.globalAlpha = 0.6;
-  ctx.beginPath();
-  ctx.moveTo(sweepX, a.y);
-  ctx.lineTo(sweepX, a.y + a.h);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
+  if (isRadiating(state)) drawSweep(ctx, a, state);
 
-  // Contacts in the scan volume.
-  const ls = lsContact(state);
   for (const c of state.contacts) {
-    if (!isDetected(state, c) || !hasBeenSwept(state, c)) continue;
+    if (!isVisible(state, c)) continue;
     const x = azToX(a, c.azDeg);
     const y = elToY(contactElevation(state, c));
-    brick(ctx, x, y, ls && c.id === ls.id, sweepGlow(state, c.id));
+    brick(ctx, x, y, designationMark(state, c), sweepGlow(state, c.id));
   }
 
   if (state.tdcPriority === 'azel') {
@@ -625,15 +794,14 @@ export function drawSa(ctx, a, state) {
   ctx.lineTo(cx + 4, oy + 12);
   ctx.stroke();
 
-  // Contacts the radar currently detects (in the scan volume, within range).
-  const ls = lsContact(state);
+  // Contacts the radar is displaying, within range.
   for (const c of state.contacts) {
-    if (!isDetected(state, c) || c.rangeNmi > range || !hasBeenSwept(state, c)) continue;
+    if (!isVisible(state, c) || c.rangeNmi > range) continue;
     const ang = ((c.azDeg - 90) * Math.PI) / 180;
     const d = (c.rangeNmi / range) * R;
     const x = cx + Math.cos(ang) * d;
     const y = oy + Math.sin(ang) * d;
-    hafu(ctx, x, y, 'square', 'diamond', false, YELLOW);
+    hafu(ctx, x, y, 'square', null, null, YELLOW);
   }
 
   if (state.tdcPriority === 'sa') {
