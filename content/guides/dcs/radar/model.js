@@ -10,14 +10,21 @@ export const BARS_OPTIONS = [1, 2, 4, 6];
 export const RANGE_OPTIONS = [5, 10, 20, 40, 80, 160]; // nmi
 export const SA_RANGE_OPTIONS = [5, 10, 20, 40, 80, 160, 320]; // nmi; SA has wider coverage option
 export const SA_RANGE_OPTIONS_DCNTR = [7.5, 15, 30, 60, 120, 240, 480]; // nmi; 1.5x centered (ownship 3/4 from top)
-export const BAR_DEG = 3.75; // elevation degrees covered per bar (4B = 15° total, ±7.5°)
-export const ELEV_LIMIT_DEG = 70; // max antenna tilt up/down
+export const BEAM_EL_DEG = 3.3; // elevation height of the radar beam
+export const ELEV_LIMIT_DEG = 60; // max antenna tilt up/down, for every bar setting
+export const ELEV_SCALE_DEG = 60; // ATK RDR elevation caret scale: display top/bottom
+export const AZEL_VIEW_EL_DEG = 80; // AZ/EL page elevation scale: display top/bottom
 export const SCOPE_AZ_DEG = 70; // B-scope shows +/- this azimuth (fits the 140° max option)
 export const MAX_DETECT_NMI = 80; // Hornet radar detection ceiling; contacts beyond this never paint
 
 export const SWEEP_DEG_PER_SEC = 70; // angular rate of the sweep beam
 export const SWEEP_BEAM_AZ_DEG = 6;   // total azimuth width of sweep sub-beam (visual + detection)
-export const GLOW_DURATION_MS = 3000; // ms over which a contact's sweep glow fades to baseline
+export const GLOW_DURATION_SEC = 3; // time over which a contact's sweep glow fades to baseline
+
+export const AGING_OPTIONS = [2, 4, 8, 16, 32]; // seconds a contact stays displayed after its last hit
+export const MAX_TRACKS = 10; // TWS trackfile limit; other contacts are raw hits
+// TWS limits the azimuth width by bar setting. 1B is not available.
+const TWS_AZ_BY_BARS = { 2: [20, 40, 60, 80], 4: [20, 40], 6: [20] };
 
 const N_HOSTILE = 2;
 const N_FRIENDLY = 2;
@@ -65,15 +72,21 @@ export function createState() {
       elevDeg: 0, // antenna tilt center
       barsIndex: BARS_OPTIONS.indexOf(4),
       rangeIndex: RANGE_OPTIONS.indexOf(40),
-      declutter: false,
-      mode: 'RWS', // 'RWS' | 'STT'
+      declutterLevel: 2, // 0 = off, 1 = DCLTR 1, 2 = DCLTR 2
+      mode: 'RWS', // 'RWS' | 'TWS' | 'STT'
+      searchMode: 'RWS', // mode to return to from STT
+      agingIndex: AGING_OPTIONS.indexOf(16),
+      silent: false, // SIL
+      activeScan: false, // one ACTIVE frame is running while silent
+      twsCentering: 'MAN', // 'MAN' | 'AUTO' | 'BIAS'
+      hits: false, // TWS HITS option
     },
     saRangeIndex: saIdx,
     saRangeIndexDcntr: SA_RANGE_OPTIONS_DCNTR.indexOf(60),
     saCentered: true,
     assists: {
       show3dVolume: true,
-      ltws: false,
+      ltws: true,
     },
     tdcPriority: 'atk', // 'azel' | 'sa' | 'atk'
     // Per-page TDC cursors in normalized display coords (x 0..1 left..right, y 0..1 top..bottom).
@@ -85,12 +98,15 @@ export function createState() {
     rangeBump: { edge: null, time: 0 }, // range bump gesture state
     tdcDepressed: false,
     lsId: null, // Launch & Steer designated contact
+    dt2Id: null, // second designated contact
+    atkPage: 'main', // ATK RDR page: 'main' | 'data'
+    clockSec: 0, // trainer time; only advances while the page is animating
     sweep: {
       azDeg: -70, // starts at left edge of the default 140° cone
       dir: 1,     // +1 = left-to-right, -1 = right-to-left
       barIdx: 5,  // clamps to nBars-1 (top bar) on first tick
     },
-    contactGlowTimes: {}, // contact id → performance.now() at last sweep illumination
+    contactGlowTimes: {}, // contact id → clockSec at last sweep illumination
   };
 }
 
@@ -100,8 +116,23 @@ export function azWidth(state) {
   return AZ_OPTIONS[state.radar.azIndex];
 }
 
+export function barCount(state) {
+  return BARS_OPTIONS[state.radar.barsIndex];
+}
+
+// Elevation between bar centers. TWS spreads its 2-bar scan wider.
+export function barSpacing(state) {
+  return state.radar.mode === 'TWS' && barCount(state) === 2 ? 2 : 1.3;
+}
+
+// Total elevation covered by the bar scan, including the height of the beam.
 export function barSpan(state) {
-  return BARS_OPTIONS[state.radar.barsIndex] * BAR_DEG;
+  return (barCount(state) - 1) * barSpacing(state) + BEAM_EL_DEG;
+}
+
+// Seconds a contact stays displayed after its last hit.
+export function aging(state) {
+  return AGING_OPTIONS[state.radar.agingIndex];
 }
 
 export function displayRange(state) {
@@ -166,13 +197,35 @@ export function inScanVolume(state, contact) {
   return inAzCone(state, contact) && inElCone(state, contact);
 }
 
-// A contact paints when it's in the scan volume and within radar detection range.
-// In STT, only the locked contact (lsId) paints.
-export function isDetected(state, contact) {
-  if (state.radar.mode === 'STT') {
-    return contact.id === state.lsId && contact.rangeNmi <= MAX_DETECT_NMI;
-  }
-  return inScanVolume(state, contact) && contact.rangeNmi <= MAX_DETECT_NMI;
+// A contact is displayed from its last radar hit until it ages out, even if the
+// scan has moved away. In STT, only the locked contact is displayed.
+export function isVisible(state, contact) {
+  if (state.radar.mode === 'STT' && contact.id !== state.lsId) return false;
+  return state.contactGlowTimes[contact.id] != null;
+}
+
+// Contacts shown as trackfiles in TWS: designated targets first, then the
+// nearest contacts within the display range.
+export function twsTracks(state) {
+  const designated = (c) => c.id === state.lsId || c.id === state.dt2Id;
+  return state.contacts
+    .filter((c) => isVisible(state, c) && (designated(c) || c.rangeNmi <= displayRange(state)))
+    .sort((a, b) => designated(b) - designated(a) || a.rangeNmi - b.rangeNmi)
+    .slice(0, MAX_TRACKS)
+    .sort((a, b) => a.rangeNmi - b.rangeNmi);
+}
+
+// Closing speed (kt) between ownship and a contact. Negative when opening.
+export function closureKt(state, contact) {
+  const rad = Math.PI / 180;
+  return state.ownship.speedKt * Math.cos(contact.azDeg * rad)
+    - contact.speedKt * Math.cos(aspectDeg(state, contact) * rad);
+}
+
+// Contact heading relative to the line of sight: 0 = flying away, 180 = flying at ownship.
+export function aspectDeg(state, contact) {
+  const bearing = state.ownship.headingDeg + contact.azDeg;
+  return (((contact.headingDeg - bearing) % 360) + 360) % 360;
 }
 
 // Altitude (ft) of the top/bottom of the scan cone at a given range.
@@ -187,20 +240,96 @@ export function coneAltitudesAt(state, rangeNmi) {
 
 // --- Mutations ---
 
+function azAllowed(state, widthDeg) {
+  return state.radar.mode !== 'TWS' || TWS_AZ_BY_BARS[barCount(state)].includes(widthDeg);
+}
+
+// Step the azimuth width by +1/-1 option, skipping widths the mode does not allow.
+function stepAz(state, step) {
+  if (state.radar.mode === 'STT') return;
+  const n = AZ_OPTIONS.length;
+  do {
+    state.radar.azIndex = (state.radar.azIndex + step + n) % n;
+  } while (!azAllowed(state, AZ_OPTIONS[state.radar.azIndex]));
+}
+
+// Narrow the azimuth to the widest option the mode and bar setting allow.
+function limitAz(state) {
+  while (!azAllowed(state, azWidth(state))) state.radar.azIndex--;
+}
+
 export function cycleAz(state) {
-  state.radar.azIndex = (state.radar.azIndex + 1) % AZ_OPTIONS.length;
+  stepAz(state, 1);
 }
 
 export function cycleBars(state) {
+  if (state.radar.mode === 'STT') return;
   state.radar.barsIndex = (state.radar.barsIndex + 1) % BARS_OPTIONS.length;
+  if (state.radar.mode === 'TWS') {
+    if (barCount(state) === 1) state.radar.barsIndex = BARS_OPTIONS.indexOf(2);
+    limitAz(state);
+  }
 }
 
 export function rangeUp(state) {
+  if (state.radar.mode === 'STT') return; // STT sets the range scale itself
   state.radar.rangeIndex = (state.radar.rangeIndex + 1) % RANGE_OPTIONS.length;
 }
 
 export function rangeDown(state) {
+  if (state.radar.mode === 'STT') return;
   state.radar.rangeIndex = (state.radar.rangeIndex - 1 + RANGE_OPTIONS.length) % RANGE_OPTIONS.length;
+}
+
+export function cycleAging(state) {
+  state.radar.agingIndex = (state.radar.agingIndex + 1) % AGING_OPTIONS.length;
+}
+
+export function cycleDeclutter(state) {
+  state.radar.declutterLevel = (state.radar.declutterLevel + 1) % 3;
+}
+
+export function toggleDataPage(state) {
+  state.atkPage = state.atkPage === 'data' ? 'main' : 'data';
+}
+
+export function toggleHits(state) {
+  state.radar.hits = !state.radar.hits;
+}
+
+export function setLtws(state, on) {
+  state.assists.ltws = on;
+  clearUnsupportedDesignations(state);
+}
+
+// SIL stops the radar; displayed contacts keep aging. In STT it only breaks the
+// lock: the radar returns to search and keeps transmitting.
+export function toggleSilent(state) {
+  if (state.radar.mode === 'STT') {
+    exitSTT(state);
+    return;
+  }
+  state.radar.silent = !state.radar.silent;
+  state.radar.activeScan = false;
+}
+
+// ACTIVE: run one complete frame while silent.
+export function startActiveScan(state) {
+  if (!state.radar.silent) return;
+  state.radar.activeScan = true;
+  state.sweep = { azDeg: azBounds(state).lo, dir: 1, barIdx: barCount(state) - 1 };
+}
+
+// True while the antenna is scanning or tracking.
+export function isRadiating(state) {
+  return !state.radar.silent || state.radar.activeScan;
+}
+
+// ERASE: remove every displayed contact until it is hit again.
+export function eraseContacts(state) {
+  if (state.radar.mode === 'STT') return;
+  state.contactGlowTimes = {};
+  ageContacts(state);
 }
 
 export function cycleSaScale(state) {
@@ -215,17 +344,13 @@ export function toggleSaCenter(state) {
   state.saCentered = !state.saCentered;
 }
 
-// Slew antenna elevation by a (possibly fractional) delta, clamped to the gimbal.
+// Slew antenna elevation by a (possibly fractional) delta, clamped to the tilt limit.
 export function slewElev(state, deltaDeg) {
-  const nBars = BARS_OPTIONS[state.radar.barsIndex];
-  state.radar.elevDeg = Math.max(
-    -ELEV_LIMIT_DEG + (nBars - 1) * BAR_DEG,
-    Math.min(ELEV_LIMIT_DEG, state.radar.elevDeg + deltaDeg),
-  );
+  setElev(state, state.radar.elevDeg + deltaDeg);
 }
 
-export function toggleDeclutter(state) {
-  state.radar.declutter = !state.radar.declutter;
+function setElev(state, elevDeg) {
+  state.radar.elevDeg = Math.max(-ELEV_LIMIT_DEG, Math.min(ELEV_LIMIT_DEG, elevDeg));
 }
 
 // Move the ATK cursor by a normalized delta.
@@ -255,10 +380,10 @@ export function slewCursor(state, dx, dy) {
   if (azElapsed > 1000) {
     state.azBump = { edge: null, time: 0 };
   } else if (state.azBump.edge === 'left' && dx > 0) {
-    state.radar.azIndex = (state.radar.azIndex - 1 + AZ_OPTIONS.length) % AZ_OPTIONS.length;
+    stepAz(state, -1);
     state.azBump = { edge: null, time: 0 };
   } else if (state.azBump.edge === 'right' && dx < 0) {
-    state.radar.azIndex = (state.radar.azIndex + 1) % AZ_OPTIONS.length;
+    stepAz(state, 1);
     state.azBump = { edge: null, time: 0 };
   }
 
@@ -293,38 +418,85 @@ export function setTdcPriority(state, target) {
   return true;
 }
 
-// TDC depress on ATK RDR: over a contact, designate it as the Launch & Steer target.
-// If the contact under the cursor is already the L&S, enter STT.
-// Over empty space, slew the cone center to the cursor azimuth.
+// TDC depress. Over a contact, designate or lock it.
+// Over empty space on the ATK RDR, move the scan center to the cursor azimuth.
 export function tdcDepress(state) {
-  const target = contactUnderCursor(state);
+  if (state.radar.mode === 'STT') return;
+  const onAzel = state.tdcPriority === 'azel';
+  const target = onAzel ? contactUnderAzelCursor(state) : contactUnderCursor(state);
   if (target) {
-    if (target.id === state.lsId) {
-      enterSTT(state);
-    } else {
-      state.lsId = target.id;
-    }
+    designate(state, target);
     return;
   }
-  const w = azWidth(state);
-  if (w >= 180) {
-    state.radar.scanCenterDeg = 0;
-  } else {
-    const limit = SCOPE_AZ_DEG - w / 2;
-    state.radar.scanCenterDeg = Math.max(-limit, Math.min(limit, cursorAz(state)));
+  if (onAzel) return;
+  setScanCenter(state, cursorAz(state));
+  if (state.radar.mode === 'TWS' && state.radar.twsCentering === 'AUTO' && state.lsId !== null) {
+    state.radar.twsCentering = 'BIAS';
   }
 }
 
-// Step the L&S designation to the next contact in the radar cone (Undesignate
-// button). Candidates need not be on screen; the display range is bumped up if
-// the next contact lies beyond the current range so it becomes visible.
-export function stepLS(state) {
-  const detected = state.contacts
-    .filter((c) => isDetected(state, c))
-    .sort((a, b) => a.rangeNmi - b.rangeNmi);
-  if (detected.length === 0) return;
-  let idx = state.lsId !== null ? detected.findIndex((c) => c.id === state.lsId) : -1;
-  const next = detected[(idx + 1) % detected.length];
+function setScanCenter(state, azDeg) {
+  const limit = SCOPE_AZ_DEG - azWidth(state) / 2;
+  state.radar.scanCenterDeg = Math.max(-limit, Math.min(limit, azDeg));
+}
+
+function designate(state, target) {
+  const { mode } = state.radar;
+  if (mode === 'RWS' && !state.assists.ltws) {
+    lockContact(state, target);
+  } else if (target.id === state.lsId) {
+    enterSTT(state);
+  } else if (state.lsId === null) {
+    state.lsId = target.id;
+    if (state.dt2Id === target.id) state.dt2Id = null;
+  } else if (target.id === state.dt2Id) {
+    // TWS swaps the L&S and DT2. RWS replaces the L&S and leaves no DT2.
+    state.dt2Id = mode === 'TWS' ? state.lsId : null;
+    state.lsId = target.id;
+  } else {
+    state.dt2Id = target.id;
+  }
+}
+
+// Undesignate: break an STT lock, otherwise swap the L&S and DT2, or step the
+// L&S to the next contact when there is no DT2.
+export function undesignate(state) {
+  if (state.radar.mode === 'STT') {
+    exitSTT(state);
+  } else if (state.radar.mode === 'RWS' && !state.assists.ltws) {
+    return;
+  } else if (state.dt2Id !== null) {
+    [state.lsId, state.dt2Id] = [state.dt2Id, state.lsId];
+  } else {
+    stepLS(state);
+  }
+}
+
+// Sensor Control Switch right with TDC priority already on the ATK RDR: lock the
+// contact under the cursor, else the L&S, else the closest contact in the scan
+// volume out to the display range. In STT, break the lock.
+export function acquire(state) {
+  if (state.radar.mode === 'STT') {
+    exitSTT(state);
+    return;
+  }
+  const closest = () => state.contacts
+    .filter((c) => inScanVolume(state, c) && c.rangeNmi <= Math.min(displayRange(state), MAX_DETECT_NMI))
+    .sort((a, b) => a.rangeNmi - b.rangeNmi)[0];
+  const target = contactUnderCursor(state) || lsContact(state) || closest();
+  if (target) lockContact(state, target);
+}
+
+// Step the L&S designation to the next displayed contact, nearest first.
+// The display range is raised if the next contact lies beyond it.
+function stepLS(state) {
+  const candidates = (state.radar.mode === 'TWS'
+    ? twsTracks(state)
+    : state.contacts.filter((c) => isVisible(state, c))
+  ).sort((a, b) => a.rangeNmi - b.rangeNmi);
+  if (candidates.length === 0) return;
+  const idx = candidates.findIndex((c) => c.id === state.lsId);
+  const next = candidates[(idx + 1) % candidates.length];
   state.lsId = next.id;
   while (
     next.rangeNmi > displayRange(state) &&
@@ -334,22 +506,95 @@ export function stepLS(state) {
   }
 }
 
-// Find the detected contact nearest the ATK cursor, within a small pick radius.
-export function contactUnderCursor(state) {
-  const range = displayRange(state);
+// RWS without LTWS has no designations. STT always has an L&S.
+function clearUnsupportedDesignations(state) {
+  if (state.radar.mode === 'RWS' && !state.assists.ltws) {
+    state.lsId = null;
+    state.dt2Id = null;
+  }
+}
+
+// --- TWS ---
+
+// Switch between RWS and TWS. TWS narrows the scan to an allowed size and
+// designates the highest-priority track if there is no L&S.
+export function toggleTws(state) {
+  if (state.radar.mode === 'STT') return;
+  if (state.radar.mode === 'TWS') {
+    state.radar.mode = 'RWS';
+    state.radar.twsCentering = 'MAN';
+    clearUnsupportedDesignations(state);
+    return;
+  }
+  state.radar.mode = 'TWS';
+  if (barCount(state) === 1) state.radar.barsIndex = BARS_OPTIONS.indexOf(2);
+  limitAz(state);
+  autoDesignate(state);
+}
+
+// Designate the nearest track when TWS has no L&S. The DT2 is never set automatically.
+function autoDesignate(state) {
+  if (state.radar.mode !== 'TWS' || state.lsId !== null) return;
+  const track = twsTracks(state).find((c) => c.id !== state.dt2Id);
+  if (track) state.lsId = track.id;
+}
+
+export function toggleTwsCentering(state) {
+  state.radar.twsCentering = state.radar.twsCentering === 'MAN' ? 'AUTO' : 'MAN';
+}
+
+// RSET: drop manual designations and BIAS, and return to normal ranking.
+export function resetTws(state) {
+  state.lsId = null;
+  state.dt2Id = null;
+  if (state.radar.twsCentering === 'BIAS') state.radar.twsCentering = 'AUTO';
+  autoDesignate(state);
+}
+
+// AUTO keeps the scan centered on the L&S. BIAS keeps only the elevation centered.
+function centerTwsScan(state) {
+  const ls = lsContact(state);
+  const { mode, twsCentering } = state.radar;
+  if (mode !== 'TWS' || twsCentering === 'MAN') return;
+  if (!ls) {
+    if (twsCentering === 'BIAS') state.radar.twsCentering = 'AUTO';
+    return;
+  }
+  if (twsCentering === 'AUTO') setScanCenter(state, ls.azDeg);
+  setElev(state, contactElevation(state, ls));
+}
+
+const PICK_RADIUS = 0.06; // cursor pick distance, normalized display units
+
+function nearestToCursor(state, cursor, position) {
   let best = null;
-  let bestD = Infinity;
+  let bestD = PICK_RADIUS;
   for (const c of state.contacts) {
-    if (!isDetected(state, c) || c.rangeNmi > range) continue;
-    const cx = (c.azDeg + SCOPE_AZ_DEG) / (2 * SCOPE_AZ_DEG);
-    const cy = c.rangeNmi / range;
-    const d = Math.hypot(cx - state.cursorAtk.x, cy - state.cursorAtk.y);
-    if (d < bestD) {
+    if (!isVisible(state, c)) continue;
+    const { x, y } = position(c);
+    const d = Math.hypot(x - cursor.x, y - cursor.y);
+    if (y <= 1 && d <= bestD) {
       bestD = d;
       best = c;
     }
   }
-  return bestD <= 0.06 ? best : null;
+  return best;
+}
+
+const scopeX = (c) => (c.azDeg + SCOPE_AZ_DEG) / (2 * SCOPE_AZ_DEG);
+
+// Displayed contact nearest the ATK RDR cursor, within a small pick radius.
+export function contactUnderCursor(state) {
+  const range = displayRange(state);
+  return nearestToCursor(state, state.cursorAtk, (c) => ({ x: scopeX(c), y: c.rangeNmi / range }));
+}
+
+// Displayed contact nearest the AZ/EL cursor, within a small pick radius.
+export function contactUnderAzelCursor(state) {
+  return nearestToCursor(state, state.cursorAzel, (c) => ({
+    x: scopeX(c),
+    y: 0.5 - contactElevation(state, c) / (2 * AZEL_VIEW_EL_DEG),
+  }));
 }
 
 export function lsContact(state) {
@@ -357,46 +602,59 @@ export function lsContact(state) {
   return state.contacts.find((c) => c.id === state.lsId) || null;
 }
 
-// Elevation center (degrees) of bar barIdx within the current elevation band.
+// Elevation center (degrees) of bar barIdx, counted from the bottom bar.
 export function sweepBarCenterEl(state, barIdx) {
-  const s = barSpan(state);
-  return state.radar.elevDeg - s / 2 + (barIdx + 0.5) * BAR_DEG;
+  return state.radar.elevDeg + (barIdx - (barCount(state) - 1) / 2) * barSpacing(state);
 }
 
-// Enter STT: lock onto the current L&S contact, park the sweep beam over it.
+// Number of the bar being scanned, counted from the top bar.
+export function currentBar(state) {
+  return barCount(state) - Math.min(state.sweep.barIdx, barCount(state) - 1);
+}
+
+// Make a contact the L&S and lock it in STT.
+function lockContact(state, contact) {
+  if (state.radar.silent) return;
+  state.lsId = contact.id;
+  if (state.dt2Id === contact.id) state.dt2Id = null;
+  enterSTT(state);
+}
+
+// Enter STT on the current L&S contact.
 export function enterSTT(state) {
-  if (state.lsId === null) return;
   const ls = lsContact(state);
-  if (!ls) return;
+  if (!ls || state.radar.mode === 'STT' || state.radar.silent) return;
+  state.radar.searchMode = state.radar.mode;
   state.radar.mode = 'STT';
+  // Park the beam on the bar closest to the target.
+  const bar = (contactElevation(state, ls) - sweepBarCenterEl(state, 0)) / barSpacing(state);
+  state.sweep.barIdx = Math.max(0, Math.min(barCount(state) - 1, Math.round(bar)));
   state.sweep.azDeg = ls.azDeg;
-  const nBars = BARS_OPTIONS[state.radar.barsIndex];
-  const { lo } = elBounds(state);
-  const el = contactElevation(state, ls);
-  const barIdx = Math.max(0, Math.min(nBars - 1, Math.floor((el - lo) / BAR_DEG)));
-  state.sweep.barIdx = barIdx;
+  state.contactGlowTimes[ls.id] = state.clockSec;
+  autoRange(state, ls);
 }
 
-// Exit STT: return to RWS. L&S designation is preserved.
-// Clear sweep memory so contacts must be re-acquired by the resumed raster.
+// STT range scale: show the target at 40-90% of the display range.
+function autoRange(state, contact) {
+  const r = state.radar;
+  while (contact.rangeNmi > 0.9 * displayRange(state) && r.rangeIndex < RANGE_OPTIONS.length - 1) r.rangeIndex++;
+  while (contact.rangeNmi < 0.4 * displayRange(state) && r.rangeIndex > 0) r.rangeIndex--;
+}
+
+// Exit STT to the mode it was entered from. The L&S and DT2 are kept, except in
+// RWS without LTWS. The range scale stays as STT set it.
 export function exitSTT(state) {
-  state.radar.mode = 'RWS';
-  state.contactGlowTimes = {};
+  state.radar.mode = state.radar.searchMode;
+  clearUnsupportedDesignations(state);
 }
 
-// True once a contact has been illuminated by the sweep at least once since the last reset.
-export function hasBeenSwept(state, contact) {
-  return state.contactGlowTimes[contact.id] != null;
-}
-
-// Drop sweep memory for contacts no longer in the scan volume.
-// Must be called synchronously after any state mutation that changes the scan volume,
-// not just from tickSweep, so render() never sees stale glow times.
-export function pruneGlowTimes(state) {
-  if (state.radar.mode === 'STT') return;
-  for (const c of state.contacts) {
-    if (!isDetected(state, c)) delete state.contactGlowTimes[c.id];
+// Drop contacts that have aged out, and their designations.
+function ageContacts(state) {
+  for (const id of Object.keys(state.contactGlowTimes)) {
+    if (state.clockSec - state.contactGlowTimes[id] > aging(state)) delete state.contactGlowTimes[id];
   }
+  if (state.lsId !== null && state.contactGlowTimes[state.lsId] == null) state.lsId = null;
+  if (state.dt2Id !== null && state.contactGlowTimes[state.dt2Id] == null) state.dt2Id = null;
 }
 
 // Advance the sweep beam by dtSec seconds.
@@ -407,45 +665,35 @@ export function pruneGlowTimes(state) {
 //   2B: L→R bar1, R→L bar0, reset to bar1
 //   4B: L→R bar3, R→L bar2, L→R bar1, R→L bar0, reset to bar3
 export function tickSweep(state, dtSec) {
+  state.clockSec += dtSec;
   if (state.radar.mode === 'STT') {
     const ls = lsContact(state);
-    if (ls) {
-      state.sweep.azDeg = ls.azDeg;
-      state.contactGlowTimes[ls.id] = performance.now();
-    }
-    return;
+    state.sweep.azDeg = ls.azDeg;
+    state.contactGlowTimes[ls.id] = state.clockSec;
+  } else if (isRadiating(state)) {
+    centerTwsScan(state);
+    advanceSweep(state, dtSec);
   }
+  ageContacts(state);
+}
 
-  const nBars = BARS_OPTIONS[state.radar.barsIndex];
+function advanceSweep(state, dtSec) {
+  const nBars = barCount(state);
   const { lo, hi } = azBounds(state);
 
   let { azDeg, dir, barIdx } = state.sweep;
   // Clamp to current cone if radar config changed since last tick.
   azDeg = Math.max(lo, Math.min(hi, azDeg));
   barIdx = Math.min(barIdx, nBars - 1);
+  let frameDone = false;
 
   azDeg += dir * SWEEP_DEG_PER_SEC * dtSec;
 
-  if (dir > 0 && azDeg >= hi) {
-    azDeg = hi;
-    if (nBars === 1) {
-      dir = -1;
-    } else {
-      barIdx = Math.max(barIdx - 1, 0);
-      dir = -1;
-    }
-  } else if (dir < 0 && azDeg <= lo) {
-    azDeg = lo;
-    if (nBars === 1) {
-      dir = 1;
-    } else if (barIdx === 0) {
-      // Bottom bar finished — reset to top.
-      barIdx = nBars - 1;
-      dir = 1;
-    } else {
-      barIdx--;
-      dir = 1;
-    }
+  if ((dir > 0 && azDeg >= hi) || (dir < 0 && azDeg <= lo)) {
+    azDeg = dir > 0 ? hi : lo;
+    dir = -dir;
+    frameDone = barIdx === 0;
+    barIdx = frameDone ? nBars - 1 : barIdx - 1;
   }
 
   state.sweep.azDeg = azDeg;
@@ -453,37 +701,27 @@ export function tickSweep(state, dtSec) {
   state.sweep.barIdx = barIdx;
 
   // Illuminate contacts within the sweep beam footprint.
-  const beamHalf = SWEEP_BEAM_AZ_DEG / 2;
-  const barElCenter = sweepBarCenterEl(state, barIdx);
-  const barElHalf = BAR_DEG / 2;
-  const now = performance.now();
-
+  const barEl = sweepBarCenterEl(state, barIdx);
   for (const c of state.contacts) {
-    if (!inAzCone(state, c) || c.rangeNmi > MAX_DETECT_NMI) continue;
-    const el = contactElevation(state, c);
     if (
-      Math.abs(c.azDeg - azDeg) <= beamHalf &&
-      el >= barElCenter - barElHalf &&
-      el <= barElCenter + barElHalf
+      inAzCone(state, c) &&
+      c.rangeNmi <= MAX_DETECT_NMI &&
+      Math.abs(c.azDeg - azDeg) <= SWEEP_BEAM_AZ_DEG / 2 &&
+      Math.abs(contactElevation(state, c) - barEl) <= BEAM_EL_DEG / 2
     ) {
-      state.contactGlowTimes[c.id] = now;
+      state.contactGlowTimes[c.id] = state.clockSec;
     }
   }
 
-  pruneGlowTimes(state);
+  if (frameDone) {
+    state.radar.activeScan = false;
+    autoDesignate(state);
+  }
 }
 
-// Glow factor (0..1) for a contact: 1.0 just after sweep, fading to 0 over GLOW_DURATION_MS.
+// Glow factor (0..1) for a contact: 1.0 just after sweep, fading to 0 over GLOW_DURATION_SEC.
 export function sweepGlow(state, contactId) {
   const t = state.contactGlowTimes[contactId];
   if (t == null) return 0;
-  const age = (performance.now() - t) / GLOW_DURATION_MS;
-  return age >= 1 ? 0 : 1 - age;
-}
-
-export function pruneLS(state) {
-  if (state.lsId === null) return;
-  if (state.radar.mode === 'STT') return; // STT holds the lock regardless of cone position
-  const ls = lsContact(state);
-  if (!ls || !inScanVolume(state, ls)) state.lsId = null;
+  return Math.max(0, 1 - (state.clockSec - t) / GLOW_DURATION_SEC);
 }

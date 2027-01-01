@@ -4,16 +4,16 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import {
   FT_PER_NMI,
-  BAR_DEG,
+  BEAM_EL_DEG,
   SWEEP_BEAM_AZ_DEG,
   scanCenter,
   azWidth,
   barSpan,
   lsContact,
-  isDetected,
+  isVisible,
+  isRadiating,
   sweepBarCenterEl,
   sweepGlow,
-  hasBeenSwept,
 } from "./model.js";
 
 const GREEN = 0x33ff66;
@@ -171,7 +171,7 @@ export class Scene3D {
         (c.altFt - state.ownship.altFt) / FT_PER_NMI,
         -Math.cos(az) * c.rangeNmi,
       );
-      mesh.rotation.y = ((c.headingDeg - state.ownship.headingDeg) * Math.PI) / 180;
+      mesh.rotation.y = ((state.ownship.headingDeg - c.headingDeg) * Math.PI) / 180;
       this.contactGroup.add(mesh);
       return { id: c.id, mesh, mat };
     });
@@ -203,13 +203,14 @@ export class Scene3D {
 
     const showVolume = state.assists.show3dVolume;
     this.coneGroup.visible = showVolume;
+    this._sweepLines.visible = isRadiating(state);
 
     // Contacts don't move; update each contact's individual material so glow
     // intensity can vary per-contact as the sweep beam passes over them.
     const ls = lsContact(state);
     for (const entry of this._contactPool) {
       const c = state.contacts.find(c => c.id === entry.id);
-      const detected = showVolume && isDetected(state, c) && hasBeenSwept(state, c);
+      const detected = showVolume && isVisible(state, c);
       const glow = sweepGlow(state, c.id);
       if (detected) {
         entry.mat.color.setHex(GREEN);
@@ -288,8 +289,8 @@ export class Scene3D {
     const fullElLo = elC - barSpan(state) / 2;
     const fullElHi = elC + barSpan(state) / 2;
     const elCbar = sweepBarCenterEl(state, state.sweep.barIdx);
-    const beamElLo = Math.max(fullElLo, elCbar - BAR_DEG / 2);
-    const beamElHi = Math.min(fullElHi, elCbar + BAR_DEG / 2);
+    const beamElLo = Math.max(fullElLo, elCbar - BEAM_EL_DEG / 2);
+    const beamElHi = Math.min(fullElHi, elCbar + BEAM_EL_DEG / 2);
     // Convert absolute elevations to relative (cylinder is centered on elC).
     const elLoRel = beamElLo - elC;
     const elHiRel = beamElHi - elC;

@@ -1,6 +1,6 @@
 // On-screen HOTAS: TDC slew pad, TDC depress, antenna elevation rocker, undesignate, SCS.
 
-import { slewCursor, slewCursorAzel, slewCursorSa, slewElev, tdcDepress, stepLS, setTdcPriority, enterSTT, exitSTT } from "./model.js";
+import { slewCursor, slewCursorAzel, slewCursorSa, slewElev, tdcDepress, undesignate, acquire, setTdcPriority } from "./model.js";
 
 const SLEW_RATE = 1.08; // normalized cursor units per second at full deflection
 const ELEV_RATE = 21;   // antenna elevation degrees per second while held
@@ -77,7 +77,7 @@ export function setupHotas(state, onChange) {
   bindHold("tdc-depress",
     () => {
       state.tdcDepressed = true;
-      if (state.tdcPriority === 'atk') tdcDepress(state);
+      if (state.tdcPriority !== 'sa') tdcDepress(state);
       onChange();
     },
     () => { state.tdcDepressed = false; onChange(); }
@@ -85,11 +85,7 @@ export function setupHotas(state, onChange) {
   bindHold("elev-up", () => (elevDir = 1), () => (elevDir = 0));
   bindHold("elev-dn", () => (elevDir = -1), () => (elevDir = 0));
   bindButton("undesig", () => {
-    if (state.radar.mode === 'STT') {
-      exitSTT(state);
-    } else {
-      stepLS(state);
-    }
+    undesignate(state);
     onChange();
   });
 }
@@ -105,8 +101,8 @@ export function setupScs(state, onChange) {
     bindButton(id, () => {
       if (setTdcPriority(state, target)) {
         onChange();
-      } else if (id === 'scs-right' && state.tdcPriority === 'atk' && state.lsId !== null && state.radar.mode === 'RWS') {
-        enterSTT(state);
+      } else if (id === 'scs-right') {
+        acquire(state);
         onChange();
       }
     });
