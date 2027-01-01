@@ -526,7 +526,7 @@ function clearUnsupportedDesignations(state) {
 // --- TWS ---
 
 // Switch between RWS and TWS. TWS narrows the scan to an allowed size and
-// designates the highest-priority track if there is no L&S.
+// designates the highest-priority tracks if there is no L&S or DT2.
 export function toggleTws(state) {
   if (state.radar.mode === 'STT') return;
   state.radar.autoAcquire = null;
@@ -542,11 +542,14 @@ export function toggleTws(state) {
   autoDesignate(state);
 }
 
-// Designate the nearest track when TWS has no L&S. The DT2 is never set automatically.
+// Fill an empty L&S, then an empty DT2, with the nearest undesignated TWS track.
 function autoDesignate(state) {
-  if (state.radar.mode !== 'TWS' || state.lsId !== null) return;
-  const track = twsTracks(state).find((c) => c.id !== state.dt2Id);
-  if (track) state.lsId = track.id;
+  if (state.radar.mode !== 'TWS') return;
+  for (const slot of ['lsId', 'dt2Id']) {
+    if (state[slot] !== null) continue;
+    const track = twsTracks(state).find((c) => c.id !== state.lsId && c.id !== state.dt2Id);
+    if (track) state[slot] = track.id;
+  }
 }
 
 export function toggleTwsCentering(state) {
