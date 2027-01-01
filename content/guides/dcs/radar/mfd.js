@@ -504,8 +504,9 @@ export function drawAtkRdr(ctx, a, state) {
   ctx.fillText(range + "", a.x + a.w - 4, a.y + 18);
 
   ctx.textAlign = "left";
+  // Target heading. RWS shows it even when the L&S is beyond the display range.
+  if (ls && state.radar.mode !== 'TWS') ctx.fillText(fmtHeading(ls.headingDeg), a.x + 40, a.y + 20);
   if (stt) {
-    ctx.fillText(fmtHeading(ls.headingDeg), a.x + 4, a.y + 20);
     const rangeY = a.y + a.h - (ls.rangeNmi / range) * a.h;
     drawCaret(ctx, a.x + a.w, rangeY, -1);
     if (declutterLevel < 2) {
