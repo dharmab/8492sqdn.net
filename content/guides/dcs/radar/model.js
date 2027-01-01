@@ -78,6 +78,7 @@ export function createState() {
       agingIndex: AGING_OPTIONS.indexOf(16),
       silent: false, // SIL
       activeScan: false, // one ACTIVE frame is running while silent
+      autoAcquire: null, // AACQ: { previousId } of the lock that was dropped, or null
       twsCentering: 'MAN', // 'MAN' | 'AUTO' | 'BIAS'
       hits: false, // TWS HITS option
     },
@@ -310,6 +311,7 @@ export function toggleSilent(state) {
     return;
   }
   state.radar.silent = !state.radar.silent;
+  state.radar.autoAcquire = null;
   state.radar.activeScan = false;
 }
 
@@ -442,6 +444,7 @@ function setScanCenter(state, azDeg) {
 
 function designate(state, target) {
   const { mode } = state.radar;
+  state.radar.autoAcquire = null;
   if (mode === 'RWS' && !state.assists.ltws) {
     lockContact(state, target);
   } else if (target.id === state.lsId) {
@@ -458,11 +461,13 @@ function designate(state, target) {
   }
 }
 
-// Undesignate: break an STT lock, otherwise swap the L&S and DT2, or step the
+// Undesignate: break an STT lock or stop AACQ, otherwise swap the L&S and DT2, or step the
 // L&S to the next contact when there is no DT2.
 export function undesignate(state) {
   if (state.radar.mode === 'STT') {
     exitSTT(state);
+  } else if (state.radar.autoAcquire) {
+    state.radar.autoAcquire = null;
   } else if (state.radar.mode === 'RWS' && !state.assists.ltws) {
     return;
   } else if (state.dt2Id !== null) {
@@ -474,10 +479,14 @@ export function undesignate(state) {
 
 // Sensor Control Switch right with TDC priority already on the ATK RDR: lock the
 // contact under the cursor, else the L&S, else the closest contact in the scan
-// volume out to the display range. In STT, break the lock.
+// volume out to the display range. In STT, drop the lock and designations and
+// automatically acquire the next contact the sweep hits.
 export function acquire(state) {
   if (state.radar.mode === 'STT') {
+    state.radar.autoAcquire = { previousId: state.lsId };
     exitSTT(state);
+    state.lsId = null;
+    state.dt2Id = null;
     return;
   }
   const closest = () => state.contacts
@@ -520,6 +529,7 @@ function clearUnsupportedDesignations(state) {
 // designates the highest-priority track if there is no L&S.
 export function toggleTws(state) {
   if (state.radar.mode === 'STT') return;
+  state.radar.autoAcquire = null;
   if (state.radar.mode === 'TWS') {
     state.radar.mode = 'RWS';
     state.radar.twsCentering = 'MAN';
@@ -624,6 +634,7 @@ function lockContact(state, contact) {
 export function enterSTT(state) {
   const ls = lsContact(state);
   if (!ls || state.radar.mode === 'STT' || state.radar.silent) return;
+  state.radar.autoAcquire = null;
   state.radar.searchMode = state.radar.mode;
   state.radar.mode = 'STT';
   // Park the beam on the bar closest to the target.
@@ -655,6 +666,18 @@ function ageContacts(state) {
   }
   if (state.lsId !== null && state.contactGlowTimes[state.lsId] == null) state.lsId = null;
   if (state.dt2Id !== null && state.contactGlowTimes[state.dt2Id] == null) state.dt2Id = null;
+}
+
+// AACQ: lock the nearest of the contacts the beam just hit. The contact whose lock
+// was dropped is skipped unless it is the only one in the scan volume.
+function autoAcquire(state, hitContacts) {
+  const { previousId } = state.radar.autoAcquire;
+  const inRange = (c) => c.rangeNmi <= displayRange(state);
+  const hasOther = state.contacts.some((c) => c.id !== previousId && inRange(c) && inScanVolume(state, c));
+  const target = hitContacts
+    .filter((c) => inRange(c) && (c.id !== previousId || !hasOther))
+    .sort((a, b) => a.rangeNmi - b.rangeNmi)[0];
+  if (target) lockContact(state, target);
 }
 
 // Advance the sweep beam by dtSec seconds.
@@ -702,6 +725,7 @@ function advanceSweep(state, dtSec) {
 
   // Illuminate contacts within the sweep beam footprint.
   const barEl = sweepBarCenterEl(state, barIdx);
+  const hitContacts = [];
   for (const c of state.contacts) {
     if (
       inAzCone(state, c) &&
@@ -710,9 +734,14 @@ function advanceSweep(state, dtSec) {
       Math.abs(contactElevation(state, c) - barEl) <= BEAM_EL_DEG / 2
     ) {
       state.contactGlowTimes[c.id] = state.clockSec;
+      hitContacts.push(c);
     }
   }
 
+  if (state.radar.autoAcquire) {
+    autoAcquire(state, hitContacts);
+    return;
+  }
   if (frameDone) {
     state.radar.activeScan = false;
     autoDesignate(state);

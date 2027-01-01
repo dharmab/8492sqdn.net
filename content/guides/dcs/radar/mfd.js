@@ -353,6 +353,10 @@ export function drawAtkMargin(ctx, a, state) {
   ctx.textBaseline = 'bottom';
   ctx.textAlign = 'center';
   ctx.fillText(fmtHeading(headingDeg), a.x + a.w / 2, a.y - 1);
+  if (state.radar.autoAcquire) {
+    ctx.textAlign = 'left';
+    ctx.fillText('AACQ', a.x + 9, a.y - 1);
+  }
   ctx.textBaseline = 'top';
   ctx.textAlign = 'left';
   ctx.fillText(String(Math.round(calibratedKt(speedKt, altFt))), a.x, a.y + a.h + 2);
